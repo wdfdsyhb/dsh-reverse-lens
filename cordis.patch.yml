@@ -1,0 +1,10 @@
+# dsh-reverse-lens (逆光) — bundle mount layer for DeepSeek Harness.
+# raeBin: path or command name of the reverse-api-engineer CLI.
+# Set it to an absolute path, or leave "reverse-api-engineer" for PATH lookup / RAE_BIN env.
+- insert:
+    - id: reverse-lens
+      name: dsh-reverse-lens
+      config:
+        raeBin: "reverse-api-engineer"
+        defaultTimeoutMs: 1800000
+        maxOutputChars: 20000
