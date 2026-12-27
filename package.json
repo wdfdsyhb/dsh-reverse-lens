@@ -1,6 +1,6 @@
 {
   "name": "dsh-reverse-lens",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Reverse Lens (逆光): DeepSeek Harness plugin that gives your agent the reverse-api-engineer CLI as native tools.",
   "license": "MIT",
   "type": "module",
@@ -24,15 +24,21 @@
     "reverse-lens"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.4 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.4 <0.5.0-0"
   },
   "scripts": {
-    "check": "node --check index.js && node --check lib/rae.js",
-    "test": "node test/run-tests.mjs"
+    "check": "node --check index.js && node --check lib/rae.js && node --check lib/terminator.js",
+    "test": "node test/run-tests.mjs",
+    "test:integration": "node test/integration.mjs"
   },
   "dsh": {
     "bundle": {
-      "patch": "./cordis.patch.yml"
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32",
+        "linux",
+        "darwin"
+      ]
     },
     "verifiedAgainst": "0.3.0-rc.4"
   },
