@@ -2,12 +2,26 @@
 // and drives the registered tools against the real reverse-api-engineer CLI.
 // Run: node test/run-tests.mjs  (set RAE_TEST_BIN to override the CLI path)
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import * as plugin from '../index.js'
-import { parseNdjson, parseSingleJson, resolveRaeBin } from '../lib/rae.js'
+import {
+  clampTimeoutMs,
+  clipScriptOutput,
+  errorPayload,
+  finalizeSingle,
+  finalizeStream,
+  parseNdjson,
+  parseSingleJson,
+  parseStream,
+  resolveRaeBin,
+  resolveRaeBinDetailed,
+  runProcess,
+  runRae,
+  tail,
+} from '../lib/rae.js'
 
 const RAE_BIN = process.env.RAE_TEST_BIN
   || 'D:/Users/ASUS/Documents/deepseek-harness/external-tools/rae-venv/Scripts/reverse-api-engineer.exe'
@@ -69,6 +83,8 @@ await test('lens_status reports installed CLI, schema, commands, config', async 
   assert.deepEqual(value.missing_commands, [])
   assert.ok(value.commands.includes('batch') && value.commands.includes('check'))
   assert.equal(value.compatible, true)
+  assert.equal(value.binary_source, 'config')
+  assert.equal(value.version_matches_expected, true)
   assert.equal(typeof value.run_count, 'number')
   assert.match(text, /"installed": true/)
 })
@@ -170,6 +186,240 @@ await test('parseSingleJson and resolveRaeBin edge cases', async () => {
   assert.equal(parseSingleJson('not json').error.startsWith('stdout is not valid JSON'), true)
   assert.equal(resolveRaeBin({ raeBin: '' }, {}), 'reverse-api-engineer')
   assert.equal(resolveRaeBin({}, { RAE_BIN: '/x/y' }), '/x/y')
+})
+
+await test('resolveRaeBinDetailed: explicit config > RAE_BIN > auto-discovery', async () => {
+  const env = { RAE_BIN: '/from/env', PATH: '' }
+  const fromConfig = resolveRaeBinDetailed({ raeBin: '/from/config' }, env)
+  assert.equal(fromConfig.bin, '/from/config')
+  assert.equal(fromConfig.source, 'config')
+  const fromEnv = resolveRaeBinDetailed({ raeBin: 'reverse-api-engineer' }, env)
+  assert.equal(fromEnv.bin, '/from/env')
+  assert.equal(fromEnv.source, 'env')
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'rae-lens-'))
+  try {
+    const exeName = process.platform === 'win32' ? 'reverse-api-engineer.exe' : 'reverse-api-engineer'
+    const binDir = path.join(dir, '.local', 'bin')
+    mkdirSync(binDir, { recursive: true })
+    writeFileSync(path.join(binDir, exeName), '')
+    const cleanEnv = {
+      USERPROFILE: dir, HOME: dir,
+      APPDATA: path.join(dir, 'AppData', 'Roaming'),
+      LOCALAPPDATA: path.join(dir, 'AppData', 'Local'),
+      PATH: '', Path: '', RAE_BIN: '', UV_TOOL_DIR: '', UV_TOOL_BIN_DIR: '', PIPX_BIN_DIR: '', RAE_VENV: '',
+    }
+    const auto = resolveRaeBinDetailed({}, cleanEnv)
+    assert.equal(auto.source, 'auto')
+    assert.equal(path.resolve(auto.bin), path.resolve(path.join(binDir, exeName)))
+    assert.ok(auto.tried.some((d) => path.resolve(d) === path.resolve(binDir)))
+
+    const venv = path.join(dir, 'custom-venv')
+    const venvBin = path.join(venv, process.platform === 'win32' ? 'Scripts' : 'bin')
+    mkdirSync(venvBin, { recursive: true })
+    writeFileSync(path.join(venvBin, exeName), '')
+    const viaVenv = resolveRaeBinDetailed({}, { ...cleanEnv, RAE_VENV: venv })
+    assert.equal(path.resolve(viaVenv.bin), path.resolve(path.join(venvBin, exeName)))
+
+    const emptyHome = path.join(dir, 'nobody')
+    const fallback = resolveRaeBinDetailed({}, {
+      ...cleanEnv,
+      USERPROFILE: emptyHome, HOME: emptyHome, APPDATA: emptyHome, LOCALAPPDATA: emptyHome,
+    })
+    assert.equal(fallback.bin, 'reverse-api-engineer')
+    assert.equal(fallback.source, 'fallback')
+    assert.ok(fallback.tried.length > 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await test('runProcess passes stdin, captures stdout/stderr and exit code', async () => {
+  const script = 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{process.stdout.write("got:"+s);process.stderr.write("oops");process.exit(3)})'
+  const res = await runProcess(process.execPath, ['-e', script], { stdin: 'hello', timeoutMs: 10_000 })
+  assert.equal(res.exitCode, 3)
+  assert.equal(res.stdout, 'got:hello')
+  assert.equal(res.stderr, 'oops')
+  assert.equal(res.truncated, false)
+})
+
+await test('runProcess caps output and marks truncation', async () => {
+  const res = await runProcess(process.execPath, ['-e', 'process.stdout.write("x".repeat(5000));process.stderr.write("e".repeat(500))'], { maxOutputChars: 1000, timeoutMs: 10_000 })
+  assert.equal(res.truncated, true)
+  assert.equal(res.stdout.length, 1000)
+  assert.equal(res.stderr.length, 500)
+})
+
+await test('runProcess kills a hung child on timeout and preserves partial stdout', async () => {
+  const started = Date.now()
+  let caught
+  try {
+    await runProcess(process.execPath, ['-e', 'process.stdout.write("partial");setInterval(()=>{},1000)'], { timeoutMs: 600 })
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught, 'expected timeout rejection')
+  assert.equal(caught.code, 'ETIMEDOUT')
+  assert.equal(caught.timeoutMs, 600)
+  assert.equal(caught.partialStdout, 'partial')
+  assert.ok(Date.now() - started < 8000)
+})
+
+await test('runProcess aborts a running child and honours pre-aborted signals', async () => {
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(new Error('cancelled-by-test')), 150)
+  let caught
+  try {
+    await runProcess(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { signal: ac.signal, timeoutMs: 10_000 })
+  } catch (error) {
+    caught = error
+  }
+  clearTimeout(timer)
+  assert.ok(caught)
+  assert.equal(caught.code, 'ABORTED')
+  assert.match(caught.message, /cancelled-by-test/)
+
+  const pre = new AbortController()
+  pre.abort()
+  await assert.rejects(
+    () => runProcess(process.execPath, ['-e', '1'], { signal: pre.signal }),
+    (error) => error.code === 'ABORTED',
+  )
+})
+
+await test('runRae reports a helpful error for a missing binary', async () => {
+  const missing = path.join(tmpdir(), 'rae-lens-no-such-binary-' + Date.now() + '.exe')
+  let caught
+  try {
+    await runRae(['--version'], { config: { raeBin: missing }, timeoutMs: 5000 })
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught)
+  assert.equal(caught.code, 'ENOENT')
+  assert.match(caught.message, /reverse-api-engineer binary not found/)
+})
+
+await test('finalizeSingle and clipScriptOutput shape results', async () => {
+  const ok = finalizeSingle('agent', { exitCode: 0, stdout: '{"status":"ok","run_id":"r1"}', stderr: 'warn\n', truncated: false }, 20000)
+  assert.equal(ok.status, 'ok')
+  assert.equal(ok.command, 'agent')
+  assert.equal(ok.exit_code, 0)
+  assert.equal(ok.stderr_tail, 'warn')
+  const arr = finalizeSingle('x', { exitCode: 0, stdout: '[1,2]', stderr: '', truncated: false }, 20000)
+  assert.deepEqual(arr.items, [1, 2])
+  assert.equal(arr.count, 2)
+  const bad = finalizeSingle('x', { exitCode: 1, stdout: 'not-json', stderr: '', truncated: false }, 20000)
+  assert.equal(bad.status, 'error')
+  assert.equal(bad.exit_code, 1)
+  assert.ok(bad.parse_error)
+  assert.equal(bad.stdout_tail, 'not-json')
+  const long = clipScriptOutput({ status: 'ok', stdout: 'a'.repeat(500), stderr: 'short' }, 100)
+  assert.equal(long.stdout_truncated, true)
+  assert.equal(long.stdout_chars, 500)
+  assert.ok(long.stdout.endsWith('a'.repeat(100)))
+  assert.equal(long.stderr, 'short')
+})
+
+await test('finalizeStream keeps final payload and summarizes progress', async () => {
+  const stdout = [
+    JSON.stringify({ event: 'run_started', run_id: 'r1' }),
+    JSON.stringify({ event: 'tool_start', name: 'browser_navigate', input: { url: 'https://example.com' } }),
+    'garbage',
+    JSON.stringify({ event: 'thinking', text: 'x'.repeat(1000) }),
+    JSON.stringify({ event: 'result', schema_version: 1, status: 'ok', run_id: 'r1', script_path: '/tmp/a.py' }),
+  ].join('\n') + '\n'
+  const parsed = parseStream(stdout)
+  assert.equal(parsed.final.status, 'ok')
+  assert.equal(parsed.progress.length, 3)
+  assert.equal(parsed.errors.length, 1)
+  const out = finalizeStream('agent', { exitCode: 0, stdout, stderr: '', truncated: false }, 20000)
+  assert.equal(out.status, 'ok')
+  assert.equal(out.run_id, 'r1')
+  assert.equal(out.command, 'agent')
+  assert.equal(out.exit_code, 0)
+  assert.equal('event' in out, false)
+  assert.equal(out.progress.event_count, 3)
+  assert.equal(out.progress.counts.tool_start, 1)
+  assert.equal(out.stream_parse_errors.length, 1)
+  assert.ok(out.progress.recent_events.length <= 8)
+  assert.ok(out.progress.recent_events[2].text.length <= 450)
+
+  const dry = finalizeStream('agent', { exitCode: 0, stdout: '{"status":"ok","mode":"dry-run"}', stderr: '', truncated: false }, 20000)
+  assert.equal(dry.status, 'ok')
+  assert.equal(dry.mode, 'dry-run')
+  assert.equal(dry.progress, undefined)
+
+  const inc = finalizeStream('agent', { exitCode: 1, stdout: '{"event":"tool_start","name":"browser_navigate"}\n', stderr: 'boom', truncated: false }, 20000)
+  assert.equal(inc.status, 'error')
+  assert.equal(inc.error_kind, 'stream_incomplete')
+  assert.equal(inc.progress.event_count, 1)
+  assert.equal(inc.stderr_tail, 'boom')
+})
+
+await test('errorPayload maps timeout, abort and missing binary; progress survives timeout', async () => {
+  const timeout = new Error('command timed out after 100 ms')
+  timeout.code = 'ETIMEDOUT'
+  timeout.partialStdout = '{"event":"tool_start","name":"browser_navigate"}\n'
+  const p = errorPayload('agent', timeout)
+  assert.equal(p.status, 'error')
+  assert.equal(p.error_kind, 'timeout')
+  assert.equal(p.progress.event_count, 1)
+  assert.equal(p.progress.counts.tool_start, 1)
+  const withFinal = Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })
+  withFinal.partialStdout = '{"event":"run_started","run_id":"r1"}\n{"event":"result","status":"ok","run_id":"r1"}\n'
+  const pf = errorPayload('agent', withFinal)
+  assert.equal(pf.error_kind, 'timeout')
+  assert.equal(pf.progress.event_count, 1)
+  assert.equal(pf.partial_result.status, 'ok')
+  assert.equal(pf.partial_result.event, undefined)
+  const raw = Object.assign(new Error('timed out'), { code: 'ETIMEDOUT', partialStdout: 'not json yet' })
+  const pr = errorPayload('agent', raw)
+  assert.equal(pr.progress, undefined)
+  assert.ok(pr.stdout_tail.includes('not json yet'))
+  const aborted = errorPayload('run', Object.assign(new Error('cancelled'), { code: 'ABORTED' }))
+  assert.equal(aborted.error_kind, 'aborted')
+  const missing = errorPayload('status', Object.assign(new Error('not found'), { code: 'ENOENT' }))
+  assert.equal(missing.error_kind, 'binary_not_found')
+  assert.equal(clampTimeoutMs(undefined, 1_800_000, 7_200_000), 1_800_000)
+  assert.equal(clampTimeoutMs(1, 1_800_000, 7_200_000), 1000)
+  assert.equal(clampTimeoutMs(999999, 1_800_000, 7_200_000), 7_200_000)
+  assert.equal(clampTimeoutMs(-5, 1_800_000, 7_200_000), 1_800_000)
+  assert.ok(tail('abcdef', 3).endsWith('def'))
+  assert.equal(tail('abc', 3), 'abc')
+})
+
+await test('tools return structured binary_not_found instead of throwing', async () => {
+  const tools2 = new Map()
+  const ctx2 = {
+    effect(fn) { return fn() },
+    tools: { register(def) { tools2.set(def.name, def); return () => tools2.delete(def.name) } },
+    logger: { info() {}, warn() {} },
+  }
+  const missing = path.join(tmpdir(), 'rae-lens-missing-' + Date.now() + '.exe')
+  plugin.apply(ctx2, { raeBin: missing, defaultTimeoutMs: 5000, maxOutputChars: 20_000 })
+  const exec2 = { signal: new AbortController().signal, callId: 'test-missing' }
+  const run = async (name, args = {}) => tools2.get(name).execute(args, exec2)
+
+  const status = await run('lens_status', {})
+  assert.equal(status.installed, false)
+  assert.equal(status.binary_source, 'config')
+  assert.match(status.error, /binary not found/)
+
+  for (const [name, args, command] of [
+    ['lens_agent', { prompt: 'x', timeoutS: 2 }, 'agent'],
+    ['lens_engineer', { runId: 'r1', timeoutS: 2 }, 'engineer'],
+    ['lens_run', { identifier: 'r1', timeoutS: 2 }, 'run'],
+    ['lens_check', { identifier: 'r1', timeoutS: 2 }, 'check'],
+    ['lens_list', {}, 'list'],
+    ['lens_show', {}, 'show'],
+    ['lens_batch', { sites: ['https://example.com'], timeoutS: 2 }, 'batch'],
+  ]) {
+    const value = await run(name, args)
+    assert.equal(value.status, 'error', name + ': ' + JSON.stringify(value))
+    assert.equal(value.error_kind, 'binary_not_found', name + ': ' + JSON.stringify(value))
+    assert.equal(value.command, command, name)
+  }
 })
 
 console.log(`\n${passed} passed, exitCode=${process.exitCode ?? 0}`)

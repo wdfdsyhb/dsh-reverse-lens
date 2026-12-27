@@ -11,12 +11,14 @@ import {
   EXPECTED_SCHEMA_VERSION,
   clampTimeoutMs,
   clipScriptOutput,
+  errorPayload,
   finalizeSingle,
+  finalizeStream,
   parseNdjson,
   parseSingleJson,
   readRaeConfig,
   renderJson,
-  resolveRaeBin,
+  resolveRaeBinDetailed,
   runRae,
   tail,
   writeRaeConfig,
@@ -51,8 +53,13 @@ const optionalString = (description) => ({ type: 'string', description })
 
 const strProp = optionalString
 
+const streamProp = {
+  type: 'boolean',
+  description: 'Capture RAE --json-stream NDJSON events and return a compact progress summary (default true). Set false for plain --json. dryRun always uses --json.',
+}
+
 function buildAgentArgv(args) {
-  const argv = ['agent', '--json']
+  const argv = ['agent', args.stream !== false && !args.dryRun ? '--json-stream' : '--json']
   if (args.dryRun) argv.push('--dry-run')
   argv.push(`--prompt=${args.prompt}`)
   if (args.url) argv.push(`--url=${args.url}`)
@@ -67,7 +74,7 @@ function buildAgentArgv(args) {
 }
 
 function buildEngineerArgv(args) {
-  const argv = ['engineer', '--json']
+  const argv = ['engineer', args.stream !== false && !args.dryRun ? '--json-stream' : '--json']
   if (args.dryRun) argv.push('--dry-run')
   if (args.fresh) argv.push('--fresh')
   if (args.prompt) argv.push(`--prompt=${args.prompt}`)
@@ -82,7 +89,7 @@ function buildEngineerArgv(args) {
 }
 
 function buildRunArgv(args) {
-  const argv = ['run', '--json']
+  const argv = ['run', args.stream !== false ? '--json-stream' : '--json']
   if (args.file) argv.push(`--file=${args.file}`)
   if (args.listScripts) argv.push('--ls')
   if (args.autoInstall) argv.push('--auto-install')
@@ -155,13 +162,27 @@ export function apply(ctx, config = {}) {
     stdin,
   })
 
+  const runSingle = async (command, argv, args, exec, options = {}) => {
+    const timeoutMs = clampTimeoutMs(args.timeoutS, pluginConfig.defaultTimeoutMs, MAX_TIMEOUT_MS)
+    let res
+    try {
+      res = await runRae(argv, runOpts(exec, timeoutMs, options.stdin))
+    } catch (error) {
+      return errorPayload(command, error, { maxOutputChars: pluginConfig.maxOutputChars })
+    }
+    const out = argv.includes('--json-stream')
+      ? finalizeStream(command, res, pluginConfig.maxOutputChars)
+      : finalizeSingle(command, res, pluginConfig.maxOutputChars)
+    return options.clip ? clipScriptOutput(out, pluginConfig.maxOutputChars) : out
+  }
+
   // -------------------------------------------------------------------------
   // lens_status
   // -------------------------------------------------------------------------
   wrap({
     name: 'lens_status',
     description:
-      'Check the reverse-api-engineer (RAE) CLI installation for this plugin: binary path, version, ' +
+      'Check the reverse-api-engineer (RAE) CLI installation for this plugin: binary path, how it was resolved, version, ' +
       'JSON schema version, available subcommands, RAE data/config location and a safe config summary. ' +
       'Call this first if other lens_* tools fail to start.',
     parameters: {
@@ -175,9 +196,11 @@ export function apply(ctx, config = {}) {
     timeoutMs: SHORT_TIMEOUT_MS,
     isConcurrencySafe() { return true },
     async execute(args, exec) {
+      const resolved = resolveRaeBinDetailed(pluginConfig)
       const result = {
         installed: false,
-        binary: resolveRaeBin(pluginConfig),
+        binary: resolved.bin,
+        binary_source: resolved.source,
         expected_version: EXPECTED_RAE_VERSION,
         expected_schema_version: EXPECTED_SCHEMA_VERSION,
       }
@@ -188,8 +211,10 @@ export function apply(ctx, config = {}) {
         result.version = m ? m[1].trim() : verText.trim()
         result.version_exit_code = ver.exitCode
         result.installed = ver.exitCode === 0
+        result.version_matches_expected = result.version === EXPECTED_RAE_VERSION
       } catch (error) {
         result.error = error.message
+        if (resolved.tried.length) result.searched_dirs = resolved.tried
         return result
       }
 
@@ -278,15 +303,14 @@ export function apply(ctx, config = {}) {
         sandbox: { type: 'boolean', description: 'Sandbox agent commands (claude/opencode only; not supported on Windows).' },
         isolated: { type: 'boolean', description: 'Isolated mode: local model only, nothing executed, no raw capture kept. Also locked on by config/RAE_ISOLATED.' },
         timeoutS: { type: 'number', minimum: 1, description: 'Optional timeout in seconds (default: plugin config, 1800s).' },
+        stream: streamProp,
       },
     },
     output: outRender,
     timeoutMs: MAX_TIMEOUT_MS,
     isConcurrencySafe() { return false },
     async execute(args, exec) {
-      const timeoutMs = clampTimeoutMs(args.timeoutS, pluginConfig.defaultTimeoutMs, MAX_TIMEOUT_MS)
-      const res = await runRae(buildAgentArgv(args), runOpts(exec, timeoutMs))
-      return finalizeSingle('agent', res, pluginConfig.maxOutputChars)
+      return runSingle('agent', buildAgentArgv(args), args, exec)
     },
   })
 
@@ -315,15 +339,14 @@ export function apply(ctx, config = {}) {
         sandbox: { type: 'boolean', description: 'Sandbox agent commands (claude/opencode only; not on Windows).' },
         isolated: { type: 'boolean', description: 'Isolated mode (local model only, nothing executed).' },
         timeoutS: { type: 'number', minimum: 1, description: 'Optional timeout in seconds.' },
+        stream: streamProp,
       },
     },
     output: outRender,
     timeoutMs: MAX_TIMEOUT_MS,
     isConcurrencySafe() { return false },
     async execute(args, exec) {
-      const timeoutMs = clampTimeoutMs(args.timeoutS, pluginConfig.defaultTimeoutMs, MAX_TIMEOUT_MS)
-      const res = await runRae(buildEngineerArgv(args), runOpts(exec, timeoutMs))
-      return finalizeSingle('engineer', res, pluginConfig.maxOutputChars)
+      return runSingle('engineer', buildEngineerArgv(args), args, exec)
     },
   })
 
@@ -347,16 +370,14 @@ export function apply(ctx, config = {}) {
         listScripts: { type: 'boolean', description: 'Only list available scripts for the run (--ls), do not execute.' },
         autoInstall: { type: 'boolean', description: 'Auto-install missing dependencies when retrying (default false).' },
         timeoutS: { type: 'number', minimum: 1, description: 'Optional timeout in seconds.' },
+        stream: streamProp,
       },
     },
     output: outRender,
     timeoutMs: MAX_TIMEOUT_MS,
     isConcurrencySafe() { return false },
     async execute(args, exec) {
-      const timeoutMs = clampTimeoutMs(args.timeoutS, pluginConfig.defaultTimeoutMs, MAX_TIMEOUT_MS)
-      const res = await runRae(buildRunArgv(args), runOpts(exec, timeoutMs))
-      const out = finalizeSingle('run', res, pluginConfig.maxOutputChars)
-      return clipScriptOutput(out, pluginConfig.maxOutputChars)
+      return runSingle('run', buildRunArgv(args), args, exec, { clip: true })
     },
   })
 
@@ -385,9 +406,7 @@ export function apply(ctx, config = {}) {
     timeoutMs: MAX_TIMEOUT_MS,
     isConcurrencySafe() { return false },
     async execute(args, exec) {
-      const timeoutMs = clampTimeoutMs(args.timeoutS, pluginConfig.defaultTimeoutMs, MAX_TIMEOUT_MS)
-      const res = await runRae(buildCheckArgv(args), runOpts(exec, timeoutMs))
-      return finalizeSingle('check', res, pluginConfig.maxOutputChars)
+      return runSingle('check', buildCheckArgv(args), args, exec)
     },
   })
 
@@ -413,7 +432,12 @@ export function apply(ctx, config = {}) {
     timeoutMs: SHORT_TIMEOUT_MS,
     isConcurrencySafe() { return true },
     async execute(args, exec) {
-      const res = await runRae(buildListArgv(args), runOpts(exec, 20_000))
+      let res
+      try {
+        res = await runRae(buildListArgv(args), runOpts(exec, 20_000))
+      } catch (error) {
+        return errorPayload('list', error, { maxOutputChars: pluginConfig.maxOutputChars })
+      }
       const parsed = parseSingleJson(res.stdout)
       const meta = { command: 'list', exit_code: res.exitCode }
       const stderrTail = res.stderr.trim()
@@ -449,7 +473,12 @@ export function apply(ctx, config = {}) {
     timeoutMs: SHORT_TIMEOUT_MS,
     isConcurrencySafe() { return true },
     async execute(args, exec) {
-      const res = await runRae(buildShowArgv(args), runOpts(exec, 20_000))
+      let res
+      try {
+        res = await runRae(buildShowArgv(args), runOpts(exec, 20_000))
+      } catch (error) {
+        return errorPayload('show', error, { maxOutputChars: pluginConfig.maxOutputChars })
+      }
       return finalizeSingle('show', res, pluginConfig.maxOutputChars)
     },
   })
@@ -523,7 +552,27 @@ export function apply(ctx, config = {}) {
         throw new Error('lens_batch: parallel must be between 1 and 16')
       }
       const timeoutMs = clampTimeoutMs(args.timeoutS, pluginConfig.defaultTimeoutMs, MAX_TIMEOUT_MS)
-      const res = await runRae(buildBatchArgv(args, fileArg), runOpts(exec, timeoutMs, stdin))
+      let res
+      try {
+        res = await runRae(buildBatchArgv(args, fileArg), runOpts(exec, timeoutMs, stdin))
+      } catch (error) {
+        const payload = errorPayload('batch', error, { maxOutputChars: pluginConfig.maxOutputChars })
+        const partial = error && typeof error.partialStdout === 'string' ? error.partialStdout : ''
+        if (partial.trim()) {
+          const parsedPartial = parseNdjson(partial)
+          const partialResults = parsedPartial.events.filter((e) => e && e.event === 'result')
+          const partialSummary = parsedPartial.events.find((e) => e && e.event === 'summary')
+          if (partialResults.length || partialSummary) {
+            delete payload.progress
+            delete payload.partial_result
+            payload.count = partialResults.length
+            payload.results = partialResults
+            payload.summary = partialSummary ?? null
+            if (parsedPartial.errors.length) payload.parse_errors = parsedPartial.errors.slice(0, 10)
+          }
+        }
+        return payload
+      }
       const { events, errors } = parseNdjson(res.stdout)
       const results = events.filter((e) => e && e.event === 'result')
       const summary = events.find((e) => e && e.event === 'summary') ?? null
@@ -601,9 +650,11 @@ export function apply(ctx, config = {}) {
     },
   })
 
+  const resolvedBin = resolveRaeBinDetailed(pluginConfig)
   ctx.logger?.info?.(
-    'reverse-api-engineer: 9 lens_* tools registered (raeBin=%s, defaultTimeoutMs=%d)',
-    resolveRaeBin(pluginConfig),
+    'reverse-api-engineer: 9 lens_* tools registered (raeBin=%s [%s], defaultTimeoutMs=%d)',
+    resolvedBin.bin,
+    resolvedBin.source,
     pluginConfig.defaultTimeoutMs,
   )
 }
