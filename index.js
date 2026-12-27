@@ -11,6 +11,7 @@ import {
   EXPECTED_SCHEMA_VERSION,
   clampTimeoutMs,
   clipScriptOutput,
+  configTypeIssues,
   errorPayload,
   finalizeSingle,
   finalizeStream,
@@ -21,6 +22,7 @@ import {
   resolveRaeBinDetailed,
   runRae,
   tail,
+  validateConfigValue,
   writeRaeConfig,
 } from './lib/rae.js'
 
@@ -256,6 +258,8 @@ export function apply(ctx, config = {}) {
         isolated: c.isolated ?? null,
         sandbox: c.sandbox ?? null,
       }
+      const configWarnings = configTypeIssues(c)
+      if (configWarnings.length) result.config_warnings = configWarnings
 
       result.compatible =
         result.installed === true &&
@@ -599,6 +603,7 @@ export function apply(ctx, config = {}) {
     description:
       'Read or update the reverse-api-engineer config file (~/.reverse-api/config.json, or $RAE_HOME/config.json). ' +
       'Use action="get" to inspect; action="set" with a patch object merges keys into the file (e.g. output_language, generate_mcp, generate_cli, agent_provider). ' +
+      'Patch values are type-checked against the upstream schema (wrong types are rejected instead of being silently ignored). ' +
       'Note: upstream config has no top-level "mode"/"model"; models are per-SDK keys such as claude_code_model. "isolated" cannot be turned off once on.',
     parameters: {
       type: 'object',
@@ -637,6 +642,12 @@ export function apply(ctx, config = {}) {
       const unknown = keys.filter((k) => !ALLOWED_CONFIG_KEYS.has(k))
       if (unknown.length) {
         throw new Error(`lens_config: unknown keys: ${unknown.join(', ')}. Allowed: ${[...ALLOWED_CONFIG_KEYS].join(', ')}`)
+      }
+      const badTypes = keys
+        .map((key) => ({ key, error: validateConfigValue(key, patch[key]) }))
+        .filter((item) => item.error)
+      if (badTypes.length) {
+        throw new Error(`lens_config: invalid value types: ${badTypes.map((item) => `${item.key} (${item.error})`).join('; ')}`)
       }
       if (current.error) throw new Error(`lens_config: existing config is unreadable, refusing to overwrite: ${current.error}`)
       const merged = { ...current.config, ...patch }

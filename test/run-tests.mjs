@@ -10,6 +10,7 @@ import * as plugin from '../index.js'
 import {
   clampTimeoutMs,
   clipScriptOutput,
+  configTypeIssues,
   errorPayload,
   finalizeSingle,
   finalizeStream,
@@ -21,6 +22,7 @@ import {
   runProcess,
   runRae,
   tail,
+  validateConfigValue,
 } from '../lib/rae.js'
 
 const RAE_BIN = process.env.RAE_TEST_BIN
@@ -156,6 +158,42 @@ await test('lens_config get/set round-trip in an isolated RAE_HOME', async () =>
     assert.equal(set2.value.config.output_language, 'python')
 
     await assert.rejects(() => call('lens_config', { action: 'set', patch: { not_a_key: 1 } }), /unknown keys/)
+    await assert.rejects(() => call('lens_config', { action: 'set', patch: { generate_mcp: 'yes' } }), /invalid value types.*generate_mcp/)
+    await assert.rejects(() => call('lens_config', { action: 'set', patch: { output_language: null } }), /invalid value types.*output_language/)
+    await assert.rejects(() => call('lens_config', { action: 'set', patch: { hermes_max_turns: 1.5 } }), /invalid value types.*hermes_max_turns/)
+    const nullable = await call('lens_config', { action: 'set', patch: { hermes_max_turns: null, cursor_setting_sources: ['user'], claude_setting_sources: [], sandbox: false } })
+    assert.equal(nullable.value.config.hermes_max_turns, null)
+    assert.deepEqual(nullable.value.config.cursor_setting_sources, ['user'])
+  } finally {
+    if (savedHome === undefined) delete process.env.RAE_HOME
+    else process.env.RAE_HOME = savedHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await test('validateConfigValue and configTypeIssues flag wrong-typed RAE settings', async () => {
+  assert.equal(validateConfigValue('output_language', 'python'), null)
+  assert.match(validateConfigValue('output_language', 3), /expected a string/)
+  assert.match(validateConfigValue('generate_mcp', 1), /expected a boolean/)
+  assert.equal(validateConfigValue('output_dir', null), null)
+  assert.equal(validateConfigValue('copilot_silence_limit', 30.5), null)
+  assert.match(validateConfigValue('copilot_silence_limit', '30'), /finite number/)
+  assert.equal(validateConfigValue('hermes_max_turns', 4), null)
+  assert.match(validateConfigValue('hermes_max_turns', 2.5), /integer/)
+  assert.match(validateConfigValue('allowed_origins', 'https://example.com'), /expected an array/)
+  assert.equal(validateConfigValue('unknown_future_key', 123), null)
+  assert.deepEqual(configTypeIssues({ output_language: 'go', generate_cli: 'yes', legacy_key: 1 }), [
+    { key: 'generate_cli', error: 'expected a boolean' },
+  ])
+
+  const savedHome = process.env.RAE_HOME
+  const dir = mkdtempSync(path.join(tmpdir(), 'rae-test-badcfg-'))
+  process.env.RAE_HOME = dir
+  try {
+    writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ generate_mcp: 'yes', output_language: 123 }))
+    const { value } = await call('lens_status', {})
+    assert.equal(value.installed, true)
+    assert.deepEqual(value.config_warnings.map((w) => w.key).sort(), ['generate_mcp', 'output_language'])
   } finally {
     if (savedHome === undefined) delete process.env.RAE_HOME
     else process.env.RAE_HOME = savedHome
@@ -248,6 +286,29 @@ await test('runProcess caps output and marks truncation', async () => {
   assert.equal(res.truncated, true)
   assert.equal(res.stdout.length, 1000)
   assert.equal(res.stderr.length, 500)
+})
+
+await test('runProcess keeps head and tail of long NDJSON streams', async () => {
+  const script = 'const out=[];for(let i=0;i<200;i++)out.push(JSON.stringify({event:"progress",i,pad:"x".repeat(20)}));out.push(JSON.stringify({event:"result",status:"ok",run_id:"r1"}));process.stdout.write(out.join("\\n")+"\\n")'
+  const res = await runProcess(process.execPath, ['-e', script], { maxOutputChars: 600, timeoutMs: 10_000 })
+  assert.equal(res.truncated, true)
+  assert.ok(res.stdout.length <= 600)
+  const parsed = parseStream(res.stdout)
+  assert.equal(parsed.errors.length, 0)
+  assert.equal(parsed.final.status, 'ok')
+  assert.equal(parsed.final.run_id, 'r1')
+  assert.ok(parsed.progress.length > 0)
+  assert.ok(parsed.progress.length < 200)
+})
+
+await test('runProcess preserves multi-byte UTF-8 across large output chunks', async () => {
+  const script = 'process.stdout.write("汉".repeat(50000))'
+  const res = await runProcess(process.execPath, ['-e', script], { maxOutputChars: 4000, timeoutMs: 10_000 })
+  assert.equal(res.truncated, true)
+  assert.equal(res.stdout.includes('\uFFFD'), false)
+  assert.equal(res.stdout.length, 4000)
+  assert.ok(res.stdout.startsWith('汉'))
+  assert.ok(res.stdout.endsWith('汉'))
 })
 
 await test('runProcess kills a hung child on timeout and preserves partial stdout', async () => {

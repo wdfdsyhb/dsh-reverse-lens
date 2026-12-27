@@ -1,6 +1,6 @@
 {
   "name": "dsh-reverse-lens",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Reverse Lens (逆光): DeepSeek Harness plugin that gives your agent the reverse-api-engineer CLI as native tools.",
   "license": "MIT",
   "type": "module",
